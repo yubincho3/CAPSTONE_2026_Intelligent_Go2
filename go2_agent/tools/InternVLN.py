@@ -1,139 +1,82 @@
-import os
-import subprocess
-import termios
-import threading
-import requests
+import json
+import shlex
 
 from langchain.agents import tool
 from .ros2 import execute_ros_command
 
 
-THREAD_STATE_TOPIC = "/thread_state"
-TOGGLE_THREAD_SERVICE = "/toggle_run_threads"
-SET_BOOL_SERVICE_TYPE = "std_srvs/srv/SetBool"
-THREAD_STATE_TIMEOUT = 3.0
-_vln_cancel = threading.Event()
+SYSTEM_STATE_TOPIC = "/internnav/system_state"
+ACTIVATE_SERVICE = "/internnav/activate"
+DEACTIVATE_SERVICE = "/internnav/deactivate"
+TRIGGER_SERVICE_TYPE = "std_srvs/srv/Trigger"
+INSTRUCTION_TOPIC = "/internnav/server/system2/instruction"
+INSTRUCTION_MSG_TYPE = "std_msgs/msg/String"
+SYSTEM2_NODE = "/internnav_system2"
 
 
-def _save_terminal_state():
-    try:
-        tty_fd = os.open("/dev/tty", os.O_RDWR)
-        tty_state = termios.tcgetattr(tty_fd)
-        return tty_fd, tty_state
-    except OSError:
-        return None, None
-
-
-def _restore_terminal_state(tty_fd, tty_state):
-    if tty_fd is None or tty_state is None:
-        return
-    try:
-        termios.tcsetattr(tty_fd, termios.TCSADRAIN, tty_state)
-    finally:
-        os.close(tty_fd)
-
-
-def _toggle_client_thread(enable):
-    request = "{data: true}" if enable else "{data: false}"
+def _toggle_client_thread(enable: bool) -> str:
+    service = ACTIVATE_SERVICE if enable else DEACTIVATE_SERVICE
     _, output = execute_ros_command(
-        f'ros2 service call {TOGGLE_THREAD_SERVICE} {SET_BOOL_SERVICE_TYPE} "{request}"'
+        f'ros2 service call {service} {TRIGGER_SERVICE_TYPE} "{{}}"'
     )
     output = output.strip()
     if output:
         return output
-    return "Requested client thread on." if enable else "Requested client thread off."
+    return "Requested InternNav on." if enable else "Requested InternNav off."
 
 
-def _check_thread_state_raw() -> str:
-    tty_fd, tty_state = _save_terminal_state()
-    try:
-        with open(os.devnull, "r") as devnull:
-            result = subprocess.run(
-                ["script", "-q", "-c", f"ros2 topic echo {THREAD_STATE_TOPIC}", "/dev/null"],
-                stdin=devnull,
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=THREAD_STATE_TIMEOUT,
-            )
-            output = f"{result.stdout}\n{result.stderr}"
-    except subprocess.TimeoutExpired as exc:
-        output = f"{exc.stdout or ''}\n{exc.stderr or ''}"
-    finally:
-        _restore_terminal_state(tty_fd, tty_state)
-
-    return output.lower()
+def _set_command(command: str):
+    # Publish to instruction topic (works when system is already configured/active)
+    data_json = json.dumps({"data": command})
+    execute_ros_command(
+        f"ros2 topic pub --once {INSTRUCTION_TOPIC} {INSTRUCTION_MSG_TYPE} {shlex.quote(data_json)}"
+    )
+    # Set ROS param so on_configure reads it on the next (re)activate cycle
+    _, param_out = execute_ros_command(
+        f"ros2 param set {SYSTEM2_NODE} instruction {shlex.quote(command)}"
+    )
+    if "error" in param_out.lower():
+        return param_out.strip()
+    return None
 
 
 @tool
 def check_client_status() -> str:
-    """Check the InternVLN client thread status from /thread_state.
-    if status is false you can turn on the client thread to execute the high-level tools for vln server."""
-    output = _check_thread_state_raw()
-    if "data: true" in output:
-        return "Client thread is on."
-    if "data: false" in output:
-        return "Client thread is off."
-    if output.strip():
-        return output.strip()
-    return "Unable to determine client thread status."
-
-
-def _wait_for_internvln_success() -> bool:
-    started = False
-    for _ in range(10):
-        if _vln_cancel.is_set():
-            return False
-        output = _check_thread_state_raw()
-        if "data: true" in output:
-            started = True
-            break
-
-    if not started:
-        return False
-
-    while not _vln_cancel.is_set():
-        output = _check_thread_state_raw()
-        if "data: false" in output:
-            return True
-
-    return False
-
-
-def _set_command(command):
-    r = requests.post(
-        "http://192.168.0.60:5801/update_instruction",
-        data=command,
-        timeout=3,
+    """Check the InternNav navigation system state from /internnav/system_state.
+    Returns 'on' when ACTIVE (navigation running), 'off' when INACTIVE or stopped.
+    If INACTIVE, call client_thread_on to start navigation."""
+    _, output = execute_ros_command(
+        f"ros2 topic echo --once --qos-durability transient_local {SYSTEM_STATE_TOPIC}"
     )
-    if r.ok:
-        return None
-    output = r.text.strip()
-    if output:
-        return output
-    return f"Error: failed to update instruction ({r.status_code})"
+    output_lower = output.lower()
+    if "data: active" in output_lower:
+        return "Client thread is on (InternNav: ACTIVE)"
+    if "data: activating" in output_lower:
+        return "Client thread is starting (InternNav: ACTIVATING)"
+    if "data: deactivating" in output_lower:
+        return "Client thread is off (InternNav: DEACTIVATING)"
+    if "data: inactive" in output_lower:
+        return "Client thread is off (InternNav: INACTIVE)"
+    if "data: error" in output_lower:
+        return "Client thread is off (InternNav: ERROR)"
+    return output.strip() or "Unable to determine client thread status."
 
 
 @tool
-def client_thread_on(command) -> str:
-    """Enable the InternVLN client control/planning threads.
-    It should process the user's command for vln server.
-    you don't need to ask about the permission.
-    """
-    # but, after you execute it, please check the thread state before executing next command"""
+def client_thread_on(command: str) -> str:
+    """Enable the InternNav navigation system with the given navigation instruction.
+    Activates all InternNav lifecycle nodes (controller → planner → system1 → system2)
+    via the manager. You do not need to ask for permission before calling this.
+    After calling, check the status before executing the next command."""
     print(command)
     error = _set_command(command)
     if error:
         return error
-    _vln_cancel.clear()
-    _toggle_client_thread(True)
-    success = _wait_for_internvln_success()
-    return "Navigation complete." if success else "Navigation cancelled."
+    return _toggle_client_thread(True)
 
 
 @tool
 def client_thread_off() -> str:
-    """Disable the InternVLN client control/planning threads.
-    you don't need to ask about the permission.
-    """
+    """Stop the InternNav navigation system by deactivating all lifecycle nodes.
+    You do not need to ask for permission before calling this."""
     return _toggle_client_thread(False)
